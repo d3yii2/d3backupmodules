@@ -3,6 +3,7 @@
 namespace vendor\d3yii2\d3backupmodules\model;
 
 use d3system\dictionaries\SysModelsDictionary;
+use d3yii2\d3backupmodules\components\CompanyBackup;
 use d3system\exceptions\D3ActiveRecordException;
 use d3yii2\d3backupmodules\Module;
 use Throwable;
@@ -24,6 +25,8 @@ use yii\web\User;
  *  - dataBackup - true, if the request was created by the data backup user
  *                 (Module::$dataBackupUsername) - add SQL data backup,
  *                 do not send e-mail
+ *  - companyBackup - true for the full company backup (createCompanyEntry(),
+ *                 component CompanyBackup, always dataBackup)
  */
 class D3BackupModule extends BaseD3BackupModule
 {
@@ -78,6 +81,37 @@ class D3BackupModule extends BaseD3BackupModule
         }
 
         return true;
+    }
+
+    /**
+     * Creates the full company backup request (component CompanyBackup).
+     * Always a data backup: data.sql + d3files/, no e-mail.
+     * Used by the console command `yii company-backup <sysCompanyId>`.
+     *
+     * @throws D3ActiveRecordException
+     */
+    public static function createCompanyEntry(int $sysCompanyId): self
+    {
+        $model = new self();
+        $model->sys_model_id = SysModelsDictionary::getIdByClassName(CompanyBackup::class);
+        /** a new class is registered in sys_models without clearing the class list cache */
+        SysModelsDictionary::clearCache();
+        $model->sys_company_id = $sysCompanyId;
+        $date = date('Y-m-d');
+        $model->data = Json::encode([
+            'date_from' => $date,
+            'date_to' => $date,
+            'error' => '',
+            'id' => [],
+            'user_id' => null,
+            'username' => 'console',
+            'dataBackup' => true,
+            'companyBackup' => true,
+        ]);
+        if (!$model->save()) {
+            throw new D3ActiveRecordException($model);
+        }
+        return $model;
     }
 
     /**

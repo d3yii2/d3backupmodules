@@ -3,7 +3,6 @@
 namespace d3yii2\d3backupmodules\components;
 
 use d3system\helpers\D3FileHelper;
-use CompanyRights\dictionaries\AuthCompanyAssigmentsDictionary;
 use d3yii2\d3files\components\FileHandler;
 use d3yii2\d3files\models\D3files;
 use ReflectionException;
@@ -28,12 +27,20 @@ use yii\helpers\VarDumper;
  *     {runtime}/{backupDirectory}/{folder}.zip and sends the e-mail.
  *
  * SQL data backup (only for archives created by Module::$dataBackupUsername):
- * compile() calls createSqlDump(), sqlDumpCompanyData(), adds module tables
- * with SqlDump::table() and finishes with finishSqlDump(). data.sql is added
+ * CommandRunner opens the dump and writes the company data (CompanySqlDump)
+ * before compile(); compile() calls createSqlDump() (returns that dump), adds
+ * module tables with SqlDump::table() and finishes with finishSqlDump(). data.sql is added
  * to the zip together with index.html.
+ *
+ * Restorable data backup: the component sets
+ * $attachmentsDir = self::ATTACHMENTS_DIR_STORAGE, fills $attachments with
+ * addRecordAttachments() (zip: d3files/<Model>/<d3files_id>.<ext>);
+ * finishSqlDump() adds the d3files_* rows of these files automatically.
  */
 class BackupBase extends Component
 {
+    public const ATTACHMENTS_DIR_DEFAULT = 'attachments';
+    public const ATTACHMENTS_DIR_STORAGE = 'd3files';
 
     /**
      * @var string directory (relative to runtime) for temporary files of the backup
@@ -51,6 +58,27 @@ class BackupBase extends Component
      *      (see getRecordFiles())
      */
     public array $attachments = [];
+
+    /**
+     * @var string directory in the zip for $attachments (see CommandRunner::createZip()):
+     *      self::ATTACHMENTS_DIR_DEFAULT - readable names from getRecordFiles();
+     *      self::ATTACHMENTS_DIR_STORAGE - storage paths from getRecordStorageFiles(),
+     *      for the data backup (files can be copied back to the d3files upload directory).
+     */
+    public string $attachmentsDir = self::ATTACHMENTS_DIR_DEFAULT;
+
+    /**
+     * @var array original file names of $attachments [name in $attachments => d3files.file_name]
+     *      (filled by addRecordAttachments(), used by getAttachmentLabel())
+     */
+    public array $attachmentNames = [];
+
+    /**
+     * @var array d3files of $attachments added by addRecordAttachments():
+     *      [className => [recordId => [d3files_id => true, ...], ...], ...]
+     *      finishSqlDump() writes their d3files_* rows (sqlDumpAttachmentFiles())
+     */
+    protected array $attachmentFileIds = [];
 
     /**
      * @var string name of the backup folder in tempDirectory, also used as
@@ -81,6 +109,13 @@ class BackupBase extends Component
      * @var array SQL data backup - errors by table [table => message]
      */
     public array $sqlErrors = [];
+
+    /**
+     * @var SqlDump|null SQL data backup opened by CommandRunner before compile()
+     *      (data backup only) - already has the company data (CompanySqlDump).
+     *      createSqlDump() returns it, CommandRunner::createZip() adds it as data.sql.
+     */
+    public ?SqlDump $sqlDump = null;
 
     /**
      * Prepares the backup data. Overwrite in the module component.
@@ -133,14 +168,19 @@ class BackupBase extends Component
     }
 
     /**
-     * Opens the SQL data backup file {runtime}/{tempDirectory}/{folder}/data.sql
-     * $folder must be set before.
+     * Returns the SQL data backup.
+     * Data backup run by CommandRunner: the dump opened by CommandRunner
+     * ($sqlDump, company data already written). Otherwise opens
+     * {runtime}/{tempDirectory}/{folder}/data.sql - $folder must be set before.
      *
      * @return SqlDump
      * @throws Exception
      */
     protected function createSqlDump(): SqlDump
     {
+        if ($this->sqlDump) {
+            return $this->sqlDump;
+        }
         if (!$this->folder) {
             throw new Exception('Backup folder is not set');
         }
@@ -149,94 +189,136 @@ class BackupBase extends Component
     }
 
     /**
-     * Closes the SQL data backup file and saves statistics for the log
+     * Finishes the SQL data backup and saves statistics for the log.
+     * Adds the d3files_* rows of the files added with addRecordAttachments()
+     * (sqlDumpAttachmentFiles()). Closes the file, except the dump opened by
+     * CommandRunner ($sqlDump) - CommandRunner runs the SQL dump extensions
+     * (SqlDumpExtensionInterface::end()) and closes it.
      */
     protected function finishSqlDump(SqlDump $dump): void
     {
-        $dump->close();
+        if ($this->attachmentFileIds) {
+            $this->sqlDumpAttachmentFiles($dump);
+        }
+        if ($this->sqlDump !== $dump) {
+            $dump->close();
+        }
         $this->sqlStats = $dump->stats;
         $this->sqlErrors = $dump->errors;
     }
 
+
+
     /**
-     * Adds the system company data to the SQL data backup:
-     *  - own company: d3c_company, branches, addresses, settings,
-     *    inv_company, inv_company_settings, inv_bank_account, inv_numbers
-     *  - all partners: the same partner list as in the system
-     *    (AuthCompanyAssigmentsDictionary::getAllPartnersId()) - d3c_company,
-     *    branches, addresses, contact persons
-     *  - users: auth_assignment, user (password hash, auth key and
-     *    registration IP are not exported), profile, d3p_person, d3p_person_contact
+     * Adds the attached files of one record to $attachments[$recordId]:
+     * readable names (getRecordFiles()) or, with
+     * $attachmentsDir = self::ATTACHMENTS_DIR_STORAGE, storage paths
+     * (getRecordStorageFiles()). Original file names go to $attachmentNames.
+     * Set $attachmentsDir before the first call.
+     * Can be called for several model classes of the same record (e.g.
+     * InvInvoice and InvInvoiceForm): files are added, the sequence number
+     * continues, a file already added is skipped (its link is still registered
+     * for the SQL data backup).
      *
-     * Every table is written once, so the SQL can be loaded into an empty database.
+     * @throws ReflectionException|\yii\db\Exception
+     */
+    public function addRecordAttachments(string $className, int $recordId): void
+    {
+        $storage = $this->attachmentsDir === self::ATTACHMENTS_DIR_STORAGE;
+        $files = $this->attachments[$recordId] ?? [];
+        $nextNr = count($files) + 1;
+        foreach (self::buildRecordFiles($className, $recordId, $storage, $nextNr) as $filePath => [$name, $fileName, $d3filesId]) {
+            $this->attachmentFileIds[$className][$recordId][$d3filesId] = true;
+            if (isset($files[$filePath])) {
+                continue;
+            }
+            $files[$filePath] = $name;
+            $this->attachmentNames[$name] = $fileName;
+        }
+        $this->attachments[$recordId] = $files;
+    }
+
+    /**
+     * Link to an attachment from index.html (zip root): {$attachmentsDir}/{name}, url-encoded
+     *
+     * @param string $name value from $attachments
+     */
+    public function getAttachmentHref(string $name): string
+    {
+        $dir = trim($this->attachmentsDir, '/');
+        $path = implode('/', array_map('rawurlencode', explode('/', $name)));
+        return $dir !== '' ? $dir . '/' . $path : $path;
+    }
+
+    /**
+     * Original file name of an attachment for index.html
+     *
+     * @param string $name value from $attachments
+     */
+    public function getAttachmentLabel(string $name): string
+    {
+        return $this->attachmentNames[$name] ?? basename($name);
+    }
+
+    /**
+     * Adds the d3files_* rows of the files added with addRecordAttachments()
+     * to the SQL data backup - the rows the storage path of the files is built from:
+     *  - d3files: the files;
+     *  - d3files_model: the links of the archived records (not deleted) and
+     *    all base links (is_file = 1) of the files - like
+     *    D3files::fileListForWidget(), also a deleted base link: it decides the
+     *    storage directory. One file can be linked to many models (e.g. an
+     *    e-mail attachment also linked to an invoice); links to records outside
+     *    the archive are not added;
+     *  - d3files_model_name: the model names of these links.
+     *
+     * Called by finishSqlDump(). Every table is written once per dump.
      *
      * @param SqlDump $dump
-     * @param int $sysCompanyId
      */
-    protected function sqlDumpCompanyData(SqlDump $dump, int $sysCompanyId): void
+    protected function sqlDumpAttachmentFiles(SqlDump $dump): void
     {
-        /** own company + all partners */
-        $companyIds = array_values(array_unique(array_merge(
-            [$sysCompanyId],
-            array_map('intval', AuthCompanyAssigmentsDictionary::getAllPartnersId($sysCompanyId))
-        )));
-
-        $dump->table('d3c_company', ['id' => $companyIds]);
-        $dump->table('d3c_company_branch', ['company_id' => $companyIds]);
-        $dump->table('d3c_address', [
-            'id' => (new Query())
-                ->select('address_id')
-                ->from('d3c_company_branch')
-                ->where(['company_id' => $companyIds])
-        ]);
-        $dump->table('auth_company_assigments', ['sys_company_id' => $sysCompanyId]);
-        $dump->table('d3c_company_setting_val', ['sys_company_id' => $sysCompanyId]);
-
-        /** invoice module company settings (inv_company - also partner settings) */
-        $dump->table('inv_company', ['sys_company_id' => $sysCompanyId]);
-        $dump->table('inv_company_settings', ['sys_company_id' => $sysCompanyId]);
-        $dump->table('inv_bank_account', ['sys_company_id' => $sysCompanyId]);
-        $dump->table('inv_numbers', ['sys_company_id' => $sysCompanyId]);
-        $dump->table('inv_numbers_documents', [
-            'number_id' => (new Query())
-                ->select('id')
-                ->from('inv_numbers')
-                ->where(['sys_company_id' => $sysCompanyId])
-        ]);
-
-        /** users of the company */
-        $userIds = (new Query())
-            ->select('user_id')
-            ->from('auth_assignment')
-            ->where(['sys_company_id' => $sysCompanyId]);
-        $dump->table('auth_assignment', ['sys_company_id' => $sysCompanyId]);
-        /** password hash and auth key are NOT NULL - exported as empty strings */
-        $dump->table('user', ['id' => $userIds], [], [
-            'password_hash' => '',
-            'auth_key' => '',
-            'registration_ip' => null,
-        ]);
-        $dump->table('profile', ['user_id' => $userIds]);
-
-        /** persons: company contact persons and users' persons */
-        $dump->table('d3c_comapny_person', ['company_id' => $companyIds]);
-        $personCondition = [
+        $allFileIds = [];
+        $recordLinks = ['or'];
+        foreach ($this->attachmentFileIds as $className => $records) {
+            $fileIds = [];
+            foreach ($records as $fileIdList) {
+                $fileIds += $fileIdList;
+            }
+            if (!$fileIds) {
+                continue;
+            }
+            $allFileIds += $fileIds;
+            $recordLinks[] = [
+                'and',
+                [
+                    'model_name_id' => (new Query())
+                        ->select('id')
+                        ->from('d3files_model_name')
+                        ->where(['name' => $className]),
+                ],
+                ['model_id' => array_keys($records)],
+                ['d3files_id' => array_keys($fileIds)],
+            ];
+        }
+        if (!$allFileIds) {
+            return;
+        }
+        $allFileIds = array_keys($allFileIds);
+        $linkCondition = [
             'or',
-            [
-                'id' => (new Query())
-                    ->select('person_id')
-                    ->from('d3c_comapny_person')
-                    ->where(['company_id' => $companyIds])
-            ],
-            ['user_id' => $userIds],
+            ['and', ['deleted' => 0], $recordLinks],
+            ['and', ['is_file' => 1], ['d3files_id' => $allFileIds]],
         ];
-        $dump->table('d3p_person', $personCondition);
-        $dump->table('d3p_person_contact', [
-            'person_id' => (new Query())
-                ->select('id')
-                ->from('d3p_person')
-                ->where($personCondition)
+
+        $dump->table('d3files_model_name', [
+            'id' => (new Query())
+                ->select('model_name_id')
+                ->from('d3files_model')
+                ->where($linkCondition),
         ]);
+        $dump->table('d3files', ['id' => $allFileIds]);
+        $dump->table('d3files_model', $linkCondition);
     }
 
     /**
@@ -250,8 +332,68 @@ class BackupBase extends Component
      */
     public static function getRecordFiles(string $className, int $recordId): array
     {
+        return array_map(static function (array $item): string {
+            return $item[0];
+        }, self::buildRecordFiles($className, $recordId, false));
+    }
+
+    /**
+     * Returns the attached files (d3files) of one record with the storage path
+     * for the zip: '<ModelShortName>/<d3files_id>.<ext>'.
+     * With $attachmentsDir = self::ATTACHMENTS_DIR_STORAGE the zip has
+     * d3files/<ModelShortName>/<d3files_id>.<ext>.
+     * <ModelShortName> is the model of the base link (is_file = 1) - the same
+     * directory name as in the d3files upload directory, so the files can be
+     * copied back. A file linked to many records has the same path - the zip
+     * gets it once.
+     * Files missing on disk are skipped and logged.
+     *
+     * @param string $className model class of the record
+     * @param int $recordId
+     * @return string[] [fullFilePath => '<ModelShortName>/<d3files_id>.<ext>', ...]
+     * @throws ReflectionException|\yii\db\Exception
+     */
+    public static function getRecordStorageFiles(string $className, int $recordId): array
+    {
+        return array_map(static function (array $item): string {
+            return $item[0];
+        }, self::buildRecordFiles($className, $recordId, true));
+    }
+
+    /**
+     * Existing files of one record with the zip name:
+     * [fullFilePath => [zipName, d3files.file_name, d3files.id], ...]
+     *  - $storage false: '{recordId}_{nr}_{fileName}' - record id and sequence
+     *    number (from $firstNr) keep the names unique in the zip;
+     *  - $storage true: '<ModelShortName>/<d3files_id>.<ext>' of the base link.
+     *
+     * @throws ReflectionException|\yii\db\Exception
+     */
+    private static function buildRecordFiles(string $className, int $recordId, bool $storage, int $firstNr = 1): array
+    {
         $files = [];
-        $i = 1;
+        $i = $firstNr;
+        foreach (self::getRecordFilePaths($className, $recordId) as $filePath => $file) {
+            if ($storage) {
+                $name = self::modelShortName($file['className']) . '/' . basename($filePath);
+            } else {
+                $name = $recordId . '_' . $i . '_' . $file['file_name'];
+                $i++;
+            }
+            $files[$filePath] = [$name, $file['file_name'], (int)$file['id']];
+        }
+        return $files;
+    }
+
+    /**
+     * Existing files of one record: [fullFilePath => row of D3files::fileListForWidget()]
+     * Files missing on disk are skipped and logged.
+     *
+     * @throws ReflectionException|\yii\db\Exception
+     */
+    private static function getRecordFilePaths(string $className, int $recordId): array
+    {
+        $files = [];
         foreach (D3files::fileListForWidget($className, $recordId, true) as $file) {
             $fileHandler = new FileHandler([
                 'model_name' => $file['className'],
@@ -260,9 +402,7 @@ class BackupBase extends Component
             ]);
             $filePath = $fileHandler->getFilePath();
             if (file_exists($filePath)) {
-                /** record id and sequence number in the name keep file names unique in the zip */
-                $files[$filePath] = $recordId . '_' . $i . '_' . $file['file_name'];
-                $i ++;
+                $files[$filePath] = $file;
             } else {
                 Yii::error(
                     'Neatrada failu: ' . VarDumper::dumpAsString($file) . PHP_EOL .
@@ -271,6 +411,15 @@ class BackupBase extends Component
             }
         }
         return $files;
+    }
+
+    /**
+     * Class name without namespace (d3files upload sub directory name)
+     */
+    private static function modelShortName(string $className): string
+    {
+        $pos = strrpos($className, '\\');
+        return $pos === false ? $className : substr($className, $pos + 1);
     }
 
 }

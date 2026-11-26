@@ -79,6 +79,30 @@ class CommandRunner extends D3CommandComponent
     public $archivesPerRun;
 
     /**
+     * @var string[] full company backup (CompanyBackup): module backup components,
+     * run in this order. Classes extend BackupBase and implement CompanyBackupInterface.
+     * example: [
+     *   'd3modules\d3invoices\components\InvInvoiceBackup',
+     *   'd3modules\lietvediba\components\RkInvoiceBackup',
+     * ]
+     */
+    public $companyBackupComponents = [];
+
+    /**
+     * @var callable[] full company backup: shared SQL parts, each called once
+     * before the components: function (SqlDump $dump, int $sysCompanyId).
+     * example: [['d3modules\d3invoices\components\InvCompanySqlDump', 'dump']]
+     */
+    public $companySqlDumps = [];
+
+    /**
+     * @var string[] SQL data backup extensions (SqlDumpExtensionInterface), for
+     * every data backup: begin() after the dump is opened, end() before it is closed.
+     * example: ['d3yii2\d3labels\components\D3LabelsBackup'] - labels of all written records
+     */
+    public $sqlDumpExtensions = [];
+
+    /**
      * @var string data backup log file. One line per data backup
      * (archives created by Module::$dataBackupUsername) - shows for which
      * companies data backups are created.
@@ -114,7 +138,8 @@ class CommandRunner extends D3CommandComponent
                 foreach(D3BackupModule::find()
                     ->where(['status' => D3BackupModule::STATUS_NEW])
                     ->orderBy(['created' => SORT_DESC])
-                    ->limit($this->archivesPerRun)->all() as $model
+                    ->limit($this->archivesPerRun)
+                    ->all() as $model
                 ) {
                     Yii::$app->SysCmp->setActiveId($model->sys_company_id);
                     $this->out('id=' . $model->id . ' created: ' . $model->created);
@@ -130,6 +155,22 @@ class CommandRunner extends D3CommandComponent
                         if (!is_callable([$component, 'compile'])) {
                             throw new \yii\base\Exception('Uncallable : ' . $componentClass . '->compile()');
                         }
+                        /** full company backup: components and shared parts from this config */
+                        if ($component instanceof CompanyBackup) {
+                            $component->components = $this->companyBackupComponents;
+                            $component->sqlDumps = $this->companySqlDumps;
+                        }
+                        /** data backup: company data once, before the module data */
+                        if ($model->isDataBackup() && $component instanceof BackupBase) {
+                            $component->sqlDump = new SqlDump(
+                                D3FileHelper::getRuntimeDirectoryPath($this->tempDirectory)
+                                . '/data_' . $model->id . '.sql'
+                            );
+                            foreach ($this->getSqlDumpExtensions() as $extension) {
+                                $extension::begin($component->sqlDump, (int)$model->sys_company_id);
+                            }
+                            CompanySqlDump::dump($component->sqlDump, (int)$model->sys_company_id);
+                        }
                         $component->compile($model);
                         $this->createZip($model, $component);
                         unset($component);
@@ -138,6 +179,9 @@ class CommandRunner extends D3CommandComponent
         } catch (Exception $e) {
             Yii::error($e);
             $this->out($e->getMessage());
+            if (isset($component) && $component instanceof BackupBase) {
+                $this->removeSqlDump($component);
+            }
             if (isset($model)) {
                 $model->writeError($e);
                 if ($model->isDataBackup()) {
@@ -226,15 +270,40 @@ class CommandRunner extends D3CommandComponent
             $zip->addFile($file, basename($file));
         }
 
+        /** SQL data backup opened by run() (company + module data + extensions) */
+        if ($component->sqlDump) {
+            if (!$component->sqlDump->isClosed()) {
+                foreach ($this->getSqlDumpExtensions() as $extension) {
+                    $extension::end($component->sqlDump, (int)$model->sys_company_id);
+                }
+                $component->sqlDump->close();
+            }
+            $component->sqlStats = $component->sqlDump->stats;
+            $component->sqlErrors = $component->sqlDump->errors;
+            $zip->addFile($component->sqlDump->filePath, 'data.sql');
+        }
+
+        /**
+         * attachments into $component->attachmentsDir; a file linked to many
+         * records has the same zip path (storage paths) - added once
+         */
+        $attachmentsDir = trim($component->attachmentsDir, '/');
+        $zipNames = [];
         foreach ($component->attachments as $recordAttchments) {
             foreach ($recordAttchments as $fullPath => $name) {
-                $zip->addFile($fullPath, 'attachments/' . $name);
+                $zipName = ($attachmentsDir !== '' ? $attachmentsDir . '/' : '') . $name;
+                if (isset($zipNames[$zipName])) {
+                    continue;
+                }
+                $zipNames[$zipName] = true;
+                $zip->addFile($fullPath, $zipName);
             }
         }
 
         $zip->close();
 
         FileHelper::removeDirectory(D3FileHelper::getRuntimeDirectoryPath($this->tempDirectory. '/' . $component->folder));
+        $this->removeSqlDump($component);
         $this->logDataBackup($model, $component, 'DONE', $zipPath);
 
         /** data backup user: no e-mail, only log */
@@ -248,6 +317,36 @@ class CommandRunner extends D3CommandComponent
         }
 
         $this->sendMail($model, $this->emailTemplateView, $component);
+    }
+
+    /**
+     * Configured SQL dump extensions
+     *
+     * @return string[] SqlDumpExtensionInterface class names
+     * @throws \yii\base\Exception
+     */
+    private function getSqlDumpExtensions(): array
+    {
+        foreach ($this->sqlDumpExtensions as $extension) {
+            if (!is_subclass_of($extension, SqlDumpExtensionInterface::class)) {
+                throw new \yii\base\Exception($extension . ' must implement SqlDumpExtensionInterface');
+            }
+        }
+        return $this->sqlDumpExtensions;
+    }
+
+    /**
+     * Closes and deletes the temporary SQL file opened by run()
+     */
+    private function removeSqlDump(BackupBase $component): void
+    {
+        if (!$component->sqlDump) {
+            return;
+        }
+        $component->sqlDump->close();
+        if (is_file($component->sqlDump->filePath)) {
+            unlink($component->sqlDump->filePath);
+        }
     }
 
     /**

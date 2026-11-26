@@ -38,6 +38,22 @@ class SqlDump
     /** @var array errors by table [table => message] */
     public array $errors = [];
 
+    /**
+     * @var array tables whose conditions of the written rows are kept [table => true]
+     *      (single column primary key only) - for SQL dump extensions, e.g.
+     *      d3labels D3LabelsBackup selects the labels of the written rows with
+     *      getWrittenQuery() as sub query (no id lists).
+     *      Set before the rows are written (SqlDumpExtensionInterface::begin()).
+     */
+    public array $trackTables = [];
+
+    /**
+     * @var array tracked tables with written rows:
+     *      [table => ['key' => primary key column, 'conditions' => [condition, ...]]]
+     *      condition null - all rows of the table
+     */
+    private array $written = [];
+
     private Connection $db;
 
     /** @var resource|null */
@@ -113,6 +129,10 @@ class SqlDump
                 $count += count($rows);
             }
             $this->write('-- ' . $table . ': ' . $count . ' rows' . PHP_EOL . PHP_EOL);
+            if ($count && isset($this->trackTables[$table]) && count($schema->primaryKey) === 1) {
+                $this->written[$table]['key'] = $schema->primaryKey[0];
+                $this->written[$table]['conditions'][] = $condition;
+            }
         } catch (Throwable $e) {
             $this->errors[$table] = $e->getMessage();
             $this->write('-- ERROR ' . $table . ': ' . str_replace(["\r", "\n"], ' ', $e->getMessage()) . PHP_EOL . PHP_EOL);
@@ -120,6 +140,46 @@ class SqlDump
         }
         $this->stats[$table] = ($this->stats[$table] ?? 0) + $count;
         return $count;
+    }
+
+    /**
+     * Tracked tables ($trackTables) with written rows
+     *
+     * @return string[]
+     */
+    public function getWrittenTables(): array
+    {
+        return array_keys($this->written);
+    }
+
+    /**
+     * Query of the primary keys of the written rows of a tracked table - the
+     * conditions of all table() calls joined with OR. Use it as sub query
+     * (e.g. ['model_record_id' => $dump->getWrittenQuery('inv_invoice')]).
+     *
+     * @return Query|null null - no rows written or the table is not tracked
+     */
+    public function getWrittenQuery(string $table): ?Query
+    {
+        if (!isset($this->written[$table])) {
+            return null;
+        }
+        $query = (new Query())
+            ->select($this->written[$table]['key'])
+            ->from($table);
+        $conditions = $this->written[$table]['conditions'];
+        if (in_array(null, $conditions, true)) {
+            return $query;
+        }
+        return $query->where(count($conditions) === 1 ? $conditions[0] : array_merge(['or'], $conditions));
+    }
+
+    /**
+     * Is the file closed
+     */
+    public function isClosed(): bool
+    {
+        return $this->handle === null;
     }
 
     /**
