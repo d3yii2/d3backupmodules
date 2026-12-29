@@ -54,6 +54,24 @@ class SqlDump
      */
     private array $written = [];
 
+    /**
+     * @var TableKey|null full company backup: keeps the keys of the written rows
+     *      (getRows()) for the delete files. A row already written by another
+     *      table() call is skipped, so the calls may overlap.
+     */
+    public ?TableKey $rowKeys = null;
+
+    /**
+     * @var array $rowKeys rows [table => [key => row hashes, 16 characters per row]]
+     */
+    private array $rows = [];
+
+    /** @var array rows that must never be deleted [table => true (all rows) | [key => true]] */
+    private array $protected = [];
+
+    /** @var array tables with rows that are deleted, but not written to the file [table => true] */
+    private array $notWritten = [];
+
     private Connection $db;
 
     /** @var resource|null */
@@ -113,6 +131,9 @@ class SqlDump
             foreach ($query->batch($this->batchSize, $this->db) as $rows) {
                 $values = [];
                 foreach ($rows as $row) {
+                    if ($this->rowKeys && !$this->addRow($table, $row)) {
+                        continue;
+                    }
                     $rowValues = [];
                     foreach ($columns as $column) {
                         $value = $row[$column];
@@ -124,9 +145,12 @@ class SqlDump
                     }
                     $values[] = '(' . implode(', ', $rowValues) . ')';
                 }
+                if (!$values) {
+                    continue;
+                }
                 /** full statement is built before writing - the file never has a half statement */
                 $this->write($insert . implode(',' . PHP_EOL, $values) . ';' . PHP_EOL);
-                $count += count($rows);
+                $count += count($values);
             }
             $this->write('-- ' . $table . ': ' . $count . ' rows' . PHP_EOL . PHP_EOL);
             if ($count && isset($this->trackTables[$table]) && count($schema->primaryKey) === 1) {
@@ -140,6 +164,89 @@ class SqlDump
         }
         $this->stats[$table] = ($this->stats[$table] ?? 0) + $count;
         return $count;
+    }
+
+    /**
+     * Rows to delete without a backup (e.g. login tokens, backup requests): only
+     * their keys are kept, the file gets a comment. Needs $rowKeys.
+     */
+    public function registerRows(string $table, array $condition): int
+    {
+        $count = 0;
+        try {
+            if (!$this->rowKeys) {
+                throw new RuntimeException('SqlDump::$rowKeys is not set');
+            }
+            foreach ((new Query())->from($table)->where($condition)->batch($this->batchSize, $this->db) as $rows) {
+                foreach ($rows as $row) {
+                    $count += $this->addRow($table, $row) ? 1 : 0;
+                }
+            }
+            $this->notWritten[$table] = true;
+            $this->write('-- Not backed up: ' . $table . ', ' . $count . ' rows' . PHP_EOL . PHP_EOL);
+        } catch (Throwable $e) {
+            $this->errors[$table] = $e->getMessage();
+            Yii::error('SqlDump table ' . $table . ': ' . $e->getMessage(), 'd3backupmodules');
+        }
+        return $count;
+    }
+
+    /**
+     * Keeps the key and hash of a row
+     *
+     * @return bool false - the row is already written
+     */
+    private function addRow(string $table, array $row): bool
+    {
+        if (!$this->rowKeys->columns($table)) {
+            throw new RuntimeException('Table without a primary key, key columns are not configured');
+        }
+        $key = $this->rowKeys->key($table, $row);
+        $exists = isset($this->rows[$table][$key]);
+        if ($exists && $this->rowKeys->isUnique($table)) {
+            return false;
+        }
+        $this->rows[$table][$key] = ($this->rows[$table][$key] ?? '') . TableKey::rowHash($row);
+        return true;
+    }
+
+    /**
+     * Written and registered rows (only with $rowKeys) [table => [key => row hashes]]
+     */
+    public function getRows(): array
+    {
+        return $this->rows;
+    }
+
+    /**
+     * @return string[] tables of registerRows()
+     */
+    public function getNotWrittenTables(): array
+    {
+        return array_keys($this->notWritten);
+    }
+
+    /**
+     * Rows that must never get into the delete files, also when they are in the backup
+     *
+     * @param array|null $keys row keys (TableKey::key()); null - all rows of the table
+     */
+    public function protect(string $table, ?array $keys = null): void
+    {
+        if ($keys === null) {
+            $this->protected[$table] = true;
+            return;
+        }
+        if (($this->protected[$table] ?? null) !== true) {
+            foreach ($keys as $key) {
+                $this->protected[$table][(string)$key] = true;
+            }
+        }
+    }
+
+    public function getProtected(): array
+    {
+        return $this->protected;
     }
 
     /**
@@ -167,6 +274,10 @@ class SqlDump
         $query = (new Query())
             ->select($this->written[$table]['key'])
             ->from($table);
+        if ($this->rowKeys && !empty($this->rows[$table])) {
+            /** exact rows: many conditions with sub queries joined by OR are very slow */
+            return $query->where($this->rowKeys->sqlCondition($table, array_keys($this->rows[$table])));
+        }
         $conditions = $this->written[$table]['conditions'];
         if (in_array(null, $conditions, true)) {
             return $query;

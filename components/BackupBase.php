@@ -81,6 +81,19 @@ class BackupBase extends Component
     protected array $attachmentFileIds = [];
 
     /**
+     * @var bool full company backup: addRecordAttachments() only registers the
+     *      records ($attachmentRecords), CompanyBackup reads the files of all
+     *      records together - also deleted links and files missing on disk
+     */
+    public bool $collectRecordsOnly = false;
+
+    /**
+     * @var array records registered by addRecordAttachments() with
+     *      $collectRecordsOnly [className => [recordId => true, ...], ...]
+     */
+    protected array $attachmentRecords = [];
+
+    /**
      * @var string name of the backup folder in tempDirectory, also used as
      *      the zip file name (without .zip). Must be set in compile().
      */
@@ -224,6 +237,10 @@ class BackupBase extends Component
      */
     public function addRecordAttachments(string $className, int $recordId): void
     {
+        if ($this->collectRecordsOnly) {
+            $this->attachmentRecords[$className][$recordId] = true;
+            return;
+        }
         $storage = $this->attachmentsDir === self::ATTACHMENTS_DIR_STORAGE;
         $files = $this->attachments[$recordId] ?? [];
         $nextNr = count($files) + 1;
@@ -416,7 +433,7 @@ class BackupBase extends Component
     /**
      * Class name without namespace (d3files upload sub directory name)
      */
-    private static function modelShortName(string $className): string
+    protected static function modelShortName(string $className): string
     {
         $pos = strrpos($className, '\\');
         return $pos === false ? $className : substr($className, $pos + 1);
