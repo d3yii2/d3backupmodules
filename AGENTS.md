@@ -221,6 +221,9 @@ New properties need a safe default. Namespace of the model is
 - console `console.php` component `d3backupmodules`: `CommandRunner`,
   `backupDirectory => 'archives'`, `tempDirectory => 'archives_tmp'`, `archivesPerRun => 5`.
   `modelComponents` is configured but **not used** by `CommandRunner`.
+- company backup and delete: `vendor/ea/app/config/component_companyBackup.php`. Decisions on what is deleted and what
+  stays (`aud_*`, `irplan_order`, `tbl_audit_trail` ...): `doc/company-delete-decisions.md` - read it before changing the
+  rules and update it with them.
 
 ## Known issues
 - `D3BackupModule::canRun()` checks status `processing`, but `CommandRunner` never
