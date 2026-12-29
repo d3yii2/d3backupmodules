@@ -11,6 +11,7 @@ use yii\helpers\Html;
  * @var array $sqlStats [table => rows]
  * @var array $sqlErrors [table => message]
  * @var int $filesCount
+ * @var array $missingFiles files not on the disk [d3files.id => has a not deleted link]
  */
 ?>
 <!DOCTYPE html>
@@ -30,6 +31,10 @@ use yii\helpers\Html;
 <body>
 <h2>"<?= Html::encode($companyName) ?>" (id=<?= $sysCompanyId ?>) datu backups</h2>
 <p>Izveidots: <?= date('d.m.Y H:i') ?>. Faili: <?= $filesCount ?> (mapē d3files/). Dati: data.sql</p>
+<?php if ($missingFiles) { ?>
+    <p class="error">Faili, kuru nav diskā: <?= count($missingFiles) ?>, no tiem ar nedzēstu piesaisti:
+        <?= count(array_filter($missingFiles)) ?> (d3files.id: <?= Html::encode(implode(', ', array_keys(array_filter($missingFiles)))) ?>)</p>
+<?php } ?>
 
 <table>
     <thead><tr><th>Komponente</th><th>Ieraksti</th></tr></thead>

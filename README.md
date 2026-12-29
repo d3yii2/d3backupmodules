@@ -187,6 +187,81 @@ public function compileCompany(SqlDump $dump, int $sysCompanyId): int
 It must not dump the company data, the shared parts (`companySqlDumps`) or rows another configured
 component dumps (e.g. contracts are dumped only by `RkContractBackup`) - every row once per `data.sql`.
 
+Tables without a module component are described in the console config of `CommandRunner`:
+```php
+'companyTables' => [                       // CompanyTablesDump: parents before children
+    ['table' => 'deal_deal', 'companyColumns' => ['sys_company_id']],
+    ['table' => 'deal_partner', 'parents' => ['deal_id' => 'deal_deal']],   // of the rows already in the backup
+    ['table' => 'token', 'parents' => ['user_id' => 'user'], 'backup' => false],  // deleted, but not written to data.sql
+],
+'companyFileModels' => [                   // files of the written rows
+    'd3modules\deal\models\DealDeal' => 'deal_deal',
+    'yii2d3\d3persons\models\D3pPerson' => ['table' => 'd3p_person', 'where' => function (int $sysCompanyId): array {
+        return [/* e.g. without persons of other companies; the output shows the count of excluded files */];
+    }],
+],
+'companyTableKeys' => [                    // row key instead of the primary key
+    'user_qr_code' => ['user_id', 'sys_company_id'],  // no primary key
+    'token' => ['user_id', 'type'],                   // secret in the primary key: keys are written to the delete files
+],
+```
+Other keys: `where` (condition or `function (int $sysCompanyId)`), `mask`, `afterFiles`. A row written by a
+component is not repeated, so conditions may overlap. All data is read in one snapshot (REPEATABLE READ).
+The backup has all d3files of the records, also with deleted links; files missing on the disk are counted in
+`index.html` and in the output. Closed, deleted and userless companies work too (`CompanyContext`).
+
+### Company delete
+
+With `CommandRunner::$companyDeleteRules` configured every full backup also creates `runtime/<backupDirectory>/delSysCompany<sysCompanyId><YYYYMMDD>/`:
+
+| File | Content |
+|---|---|
+| `delete_recods.sql` | `DELETE` by exact row keys, children before parents, one transaction |
+| `del_d3files.txt` | files to delete: `<d3files.id>` TAB `<full path>` |
+| `manifest.json` | checksums, expected row counts, rows that stay and why, problems |
+| `*.zip` | the backup (hard link, stays when the zip in `<backupDirectory>` expires) |
+| `deleted.json` | after the delete: time and counts; the directory is never overwritten then |
+
+```
+yii company-delete <sysCompanyId> <YYYYMMDD> --dry-run   # all checks, deletes and rolls back
+yii company-delete <sysCompanyId> <YYYYMMDD>             # asks to type the company id
+```
+`--dry-run` locks the rows like the real delete until it is rolled back - run it outside working hours.
+
+It refuses when: a file is missing or changed; the backup is of another company, date or database; the backup has
+problems; a row changed after the backup; the company has rows that are not in the backup; another record now
+references a row; another `company-delete` runs with the same directory. Then create a new backup. Records are deleted
+in one transaction, each statement must change the expected number of rows, and right before the commit all checks run
+again on a second connection (data changed while the operator was confirming) - otherwise everything is rolled back.
+Files are deleted after the commit, only when their `d3files` row is gone; if the run stops between, start the command
+again - it continues with the files (`deleted.json` counts only when the records are really gone from the database).
+Log: `companyDeleteLogFile` (`@runtime/logs/d3company_delete.log`).
+
+Rows that are used by others stay: `CompanyDeletePlan` checks every foreign key of the database and the rules in
+`CommandRunner::$companyDeleteRules`:
+```php
+'companyDeleteRules' => [
+    'shared' => ['inv_banks'],       // rows may stay; a used row in any other table is a problem - the delete is refused
+    'owners' => [                    // the row is deleted only together with its parent
+        ['table' => 'profile', 'parents' => ['user_id' => 'user']],
+    ],
+    'references' => [                // references without a foreign key
+        ['table' => 'd3a_activity', 'column' => 'user_id', 'parent' => 'user'],
+    ],
+    'companyColumns' => [['rk_invoice', 'to_company_id']],  // company columns besides sys_company_id
+],
+'companyNotDeleted' => ['tbl_audit_trail' => 'reason'],     // left on purpose, shown before the delete
+```
+If the company is a partner of another company, its `d3c_company` row stays and the rest is deleted.
+A globally authorised company (role `Authorised`) can not be deleted.
+
+Restore: load `data.sql`, copy `d3files/*` to the upload directory. Passwords, mailbox secrets and QR codes are not
+in the backup. In the live database rows that stayed already exist - load with `INSERT IGNORE`.
+
+Never delete the d3files directory of a company as a whole: files of other companies' records can be stored in it.
+
+The `delSysCompany*` directories contain personal data and are not removed automatically.
+
 ## Usage
 
 After configuration, need to create custom component (see example bellow) in preferred module with view.

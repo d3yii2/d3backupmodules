@@ -3,6 +3,7 @@
 namespace d3yii2\d3backupmodules\components;
 
 use CompanyRights\dictionaries\AuthCompanyAssigmentsDictionary;
+use yii2d3\d3persons\accessRights\AuthorisedCompanyRole;
 use yii\db\Query;
 
 /**
@@ -37,6 +38,14 @@ class CompanySqlDump
             [$sysCompanyId],
             array_map('intval', AuthCompanyAssigmentsDictionary::getAllPartnersId($sysCompanyId))
         )));
+
+        /** the globally authorised companies are in every data backup, no company delete may remove them */
+        $dump->protect('d3c_company', AuthCompanyAssigmentsDictionary::getAuthorisedIdList());
+        $dump->protect('auth_company_assigments', (new Query())
+            ->select('id')
+            ->from('auth_company_assigments')
+            ->where(['role_name' => AuthorisedCompanyRole::NAME])
+            ->column());
 
         $dump->table('d3c_company', ['id' => $companyIds]);
         $dump->table('d3c_company_branch', ['company_id' => $companyIds]);

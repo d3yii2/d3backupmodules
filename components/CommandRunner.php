@@ -19,6 +19,7 @@ use vendor\d3yii2\d3backupmodules\model\D3BackupModule;
 use Yii;
 use Exception;
 use yii\base\ErrorException;
+use yii\db\Transaction;
 use yii\helpers\FileHelper;
 use yii\helpers\Url;
 use yii\web\ForbiddenHttpException;
@@ -96,6 +97,39 @@ class CommandRunner extends D3CommandComponent
     public $companySqlDumps = [];
 
     /**
+     * @var array[] full company backup: tables without a module backup component (CompanyTablesDump)
+     */
+    public $companyTables = [];
+
+    /**
+     * @var array full company backup: models with files besides the components
+     * [model class => table] or [model class => ['table' => table, 'where' => function (int $sysCompanyId): array]],
+     * e.g. ['d3modules\deal\models\DealDeal' => 'deal_deal']
+     */
+    public $companyFileModels = [];
+
+    /**
+     * @var array key columns of company tables without a primary key or with a secret in it [table => [column, ...]]
+     */
+    public $companyTableKeys = [];
+
+    /**
+     * @var array rules of the company delete files, added to CompanyDeletePlan::defaultRules().
+     * Empty - the full backup does not create delete files, yii company-delete can not be used.
+     */
+    public $companyDeleteRules = [];
+
+    /**
+     * @var string[] data deliberately left after the company delete [table => reason], shown and logged
+     */
+    public $companyNotDeleted = [];
+
+    /**
+     * @var string company delete log (yii company-delete)
+     */
+    public $companyDeleteLogFile = '@runtime/logs/d3company_delete.log';
+
+    /**
      * @var string[] SQL data backup extensions (SqlDumpExtensionInterface), for
      * every data backup: begin() after the dump is opened, end() before it is closed.
      * example: ['d3yii2\d3labels\components\D3LabelsBackup'] - labels of all written records
@@ -141,6 +175,7 @@ class CommandRunner extends D3CommandComponent
                     ->limit($this->archivesPerRun)
                     ->all() as $model
                 ) {
+                    CompanyContext::restore();
                     Yii::$app->SysCmp->setActiveId($model->sys_company_id);
                     $this->out('id=' . $model->id . ' created: ' . $model->created);
                         if (!$componentClass = SysModelsDictionary::getClassList()[$model->sys_model_id] ?? false) {
@@ -157,8 +192,14 @@ class CommandRunner extends D3CommandComponent
                         }
                         /** full company backup: components and shared parts from this config */
                         if ($component instanceof CompanyBackup) {
+                            /** also closed and deleted companies, see CompanyContext */
+                            CompanyContext::activate((int)$model->sys_company_id);
                             $component->components = $this->companyBackupComponents;
                             $component->sqlDumps = $this->companySqlDumps;
+                            $component->tables = $this->companyTables;
+                            $component->fileModels = $this->companyFileModels;
+                            /** data.sql and the delete files must see the same data */
+                            $transaction = Yii::$app->db->beginTransaction(Transaction::REPEATABLE_READ);
                         }
                         /** data backup: company data once, before the module data */
                         if ($model->isDataBackup() && $component instanceof BackupBase) {
@@ -166,6 +207,9 @@ class CommandRunner extends D3CommandComponent
                                 D3FileHelper::getRuntimeDirectoryPath($this->tempDirectory)
                                 . '/data_' . $model->id . '.sql'
                             );
+                            if ($component instanceof CompanyBackup && ($this->companyTables || $this->companyDeleteRules)) {
+                                $component->sqlDump->rowKeys = new TableKey(Yii::$app->db, $this->companyTableKeys);
+                            }
                             foreach ($this->getSqlDumpExtensions() as $extension) {
                                 $extension::begin($component->sqlDump, (int)$model->sys_company_id);
                             }
@@ -177,6 +221,9 @@ class CommandRunner extends D3CommandComponent
                 }
             }
         } catch (Exception $e) {
+            if (isset($transaction) && $transaction->isActive) {
+                $transaction->rollBack();
+            }
             Yii::error($e);
             $this->out($e->getMessage());
             if (isset($component) && $component instanceof BackupBase) {
@@ -188,6 +235,8 @@ class CommandRunner extends D3CommandComponent
                     $this->logDataBackup($model, $component ?? null, 'FAILED: ' . $e->getMessage());
                 }
             }
+        } finally {
+            CompanyContext::restore();
         }
         return true;
     }
@@ -199,7 +248,7 @@ class CommandRunner extends D3CommandComponent
      */
     private function removeOldFiles(): void
     {
-        foreach (D3FileHelper::getDirectoryFiles($this->backupDirectory) as $file) {
+        foreach (D3FileHelper::getDirectoryFiles($this->backupDirectory, '*.zip') as $file) {
             $fullPath = $file;
             $time = new DateTime();
             $time->setTimestamp(filemtime($fullPath));
@@ -302,6 +351,16 @@ class CommandRunner extends D3CommandComponent
 
         $zip->close();
 
+        if ($component instanceof CompanyBackup && $component->sqlDump) {
+            if ($this->companyDeleteRules) {
+                $this->writeCompanyDeleteFiles($model, $component, $zipPath);
+            }
+            /** end of the snapshot opened by run(), nothing is changed in it */
+            if ($transaction = Yii::$app->db->getTransaction()) {
+                $transaction->commit();
+            }
+        }
+
         FileHelper::removeDirectory(D3FileHelper::getRuntimeDirectoryPath($this->tempDirectory. '/' . $component->folder));
         $this->removeSqlDump($component);
         $this->logDataBackup($model, $component, 'DONE', $zipPath);
@@ -317,6 +376,49 @@ class CommandRunner extends D3CommandComponent
         }
 
         $this->sendMail($model, $this->emailTemplateView, $component);
+    }
+
+    /**
+     * Files for yii company-delete, see CompanyDeleteFiles
+     *
+     * @throws Exception
+     */
+    private function writeCompanyDeleteFiles(D3BackupModule $model, CompanyBackup $component, string $zipPath): void
+    {
+        $sysCompanyId = (int)$model->sys_company_id;
+        $db = Yii::$app->db;
+        $dump = $component->sqlDump;
+        $plan = new CompanyDeletePlan($db, $dump->rowKeys, $sysCompanyId, $this->companyDeleteRules);
+        $plan->build($dump->getRows(), $dump->getProtected());
+        foreach ($plan->uncoveredRows() as $column => $count) {
+            $plan->problems[] = $column . ': ' . $count . ' rows are not in the backup';
+        }
+        foreach ($dump->errors as $table => $message) {
+            $plan->problems[] = $table . ': ' . $message;
+        }
+        if (isset($dump->getProtected()['d3c_company'][$sysCompanyId])) {
+            $plan->problems[] = 'the company is globally authorised (used by all companies)';
+        }
+        $directory = CompanyDeleteFiles::directoryPath($this->backupDirectory, $sysCompanyId, date('Ymd'));
+        $manifest = CompanyDeleteFiles::write($directory, $plan, $dump, $db, $sysCompanyId, $component->companyFiles, $zipPath, [
+            'companyName' => $component->companyName,
+            'missingFiles' => count($component->missingFiles),
+            'missingLiveFiles' => count(array_filter($component->missingFiles)),
+            'notDeleted' => $this->companyNotDeleted,
+        ]);
+        $this->out(' delete files: ' . $directory . ', rows: '
+            . array_sum(CompanyDeleteFiles::deleteSummary($manifest['statements'])) . ', files: ' . $manifest['filesCount']);
+        if ($component->excludedFileLinks) {
+            $this->out(' files of partners and persons shared with other companies, not in the backup and not deleted: '
+                . $component->excludedFileLinks);
+        }
+        if ($component->missingFiles) {
+            $this->out(' files not on the disk: ' . count($component->missingFiles)
+                . ', with a not deleted link: ' . count(array_filter($component->missingFiles)));
+        }
+        foreach ($plan->problems as $problem) {
+            $this->out(' PROBLEM (company-delete will refuse): ' . $problem);
+        }
     }
 
     /**

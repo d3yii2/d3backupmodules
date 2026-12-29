@@ -55,6 +55,14 @@ so keep everything here generic.
    `compileCompany($dump, $sysCompanyId)` of every component (`CompanyBackupInterface`), merges
    their attachments (keys `{componentClass}:{recordId}`) and d3files, renders
    `views/company-backup/index.php`. Zip: index.html, data.sql, d3files/.
+   Components only register file records (`BackupBase::$collectRecordsOnly`); `CompanyBackup::dumpFiles()` reads
+   all files together. Tables without a component: `CommandRunner::$companyTables` (`CompanyTablesDump`).
+   `SqlDump::$rowKeys` (only here) keeps the key and hash of every row: no row twice, exact delete list.
+5. Company delete: `createZip()` → `writeCompanyDeleteFiles()`: `CompanyDeletePlan` (what may be deleted, order),
+   `CompanyDeleteFiles` (directory `delSysCompany<id><Ymd>`). `yii company-delete` → `CompanyDeleteController` →
+   `CompanyDelete` (`load()` - also takes the lock, `check()`, `deleteRecords()` - repeats `check()` on a second
+   connection before the commit, `deleteFiles()`). Row keys get into the delete files: a table with a secret in its
+   primary key needs `companyTableKeys`. Without `companyDeleteRules` no delete files are made. See README "Company delete".
 
 ## What is backed up
 
@@ -108,8 +116,8 @@ Company ids = own `sys_company_id` + `AuthCompanyAssigmentsDictionary::getAllPar
   `@runtime/logs/d3backup_data.log` and Yii category `d3backupmodules.dataBackup`.
 
 ### NOT backed up (known gaps)
-- There is no whole-company backup: every archive covers only the selected
-  record ids of one module; company data is repeated in every data.sql.
+- Module archives cover only the selected record ids; the whole company: `yii company-backup`. The gaps below are of
+  the module archives - the full backup covers them with the host config (`companyTables`, `companyFileModels`).
 - Normal (non data backup) archives have only the physical files, renamed
   `{recordId}_{nr}_{fileName}` — not restorable. Data backups of all four
   components have `d3files/<Model>/<d3files_id>.<ext>` + d3files rows.
@@ -161,6 +169,8 @@ Used by data modules in several systems:
   `emailTemplateView` (`backupDirectory`, `tempDirectory`, `emailFrom`,
   `emailBody`, `archivesPerRun` are read directly from `$config` in the
   constructor — they must be present).
+- `CommandRunner` config `companyTables`, `companyFileModels`, `companyTableKeys`, `companyDeleteRules`,
+  `companyNotDeleted`, `companyDeleteLogFile`; console `CompanyDeleteController`.
 New properties need a safe default. Namespace of the model is
 `vendor\d3yii2\d3backupmodules\model` (legacy) — do not rename.
 
@@ -223,6 +233,18 @@ New properties need a safe default. Namespace of the model is
 - `d3backup_module.id` and `sys_company_id` are `smallint unsigned` (max 65535).
 - `composer.json` psr-4 key `"d3yii2/d3backupmodules\\"` is not a valid namespace.
 - Zips are deleted after `backupExpireDays` (default 5) — copy data backups in time.
+
+- The delete is by row keys, never by conditions: rows created after the backup must not be deleted.
+- Reverse dump order is not a delete order (e.g. `rk_payment_batch`) - use `CompanyDeletePlan::order()`.
+- A new table with company data: add it to `companyTables` (or a component) - until then `company-backup` reports
+  `rows are not in the backup` and `company-delete` refuses. A table without a `sys_company_id` column is found only
+  through its foreign keys; add others to `companyTables` / `companyDeleteRules` by hand.
+- `SysCmp::setActiveId()` returns false for closed, deleted and userless companies and keeps the previous one -
+  use `CompanyContext` where the d3files path matters.
+- `removeOldFiles()` deletes only `*.zip`: a directory in the backup directory stopped all backups.
+
+## Tests
+`vendor/bin/phpunit --bootstrap _phpunitbootstrap.php vendor/d3yii2/d3backupmodules/unit_tests` (reads the local database).
 
 ## Translations
 `Yii::t('d3backupmodules', …)`, `messages/lv`.
