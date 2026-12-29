@@ -260,7 +260,9 @@ in the backup. In the live database rows that stayed already exist - load with `
 
 Never delete the d3files directory of a company as a whole: files of other companies' records can be stored in it.
 
-The `delSysCompany*` directories contain personal data and are not removed automatically.
+The `delSysCompany*` directories contain personal data and are not removed automatically: agree how long they are kept.
+
+What is deleted, what stays and why (irekini): [doc/company-delete-decisions.md](doc/company-delete-decisions.md).
 
 ## Usage
 
